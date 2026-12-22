@@ -170,6 +170,12 @@ export interface GameViewPayload {
   serverTime: number;
 }
 
+export interface GameStreamPayload {
+  gameId: string;
+  senderId: string;
+  payload: unknown;
+}
+
 export type AckResult<T = undefined> =
   | (T extends object ? { ok: true } & T : { ok: true })
   | { ok: false; error: string };
@@ -221,12 +227,14 @@ export interface ClientToServerEvents {
     payload: { action: unknown },
     ack?: (res: AckResult) => void,
   ) => void;
+  'game:stream': (payload: { data: unknown }) => void;
   'time:ping': (ack: (res: { serverTime: number }) => void) => void;
 }
 
 export interface ServerToClientEvents {
   'room:state': (snapshot: RoomSnapshot) => void;
   'game:view': (payload: GameViewPayload) => void;
+  'game:stream': (payload: GameStreamPayload) => void;
   'game:results': (results: GameResultSummary) => void;
   'social:chat': (message: ChatMessage) => void;
   'social:react': (reaction: ReactionEvent) => void;

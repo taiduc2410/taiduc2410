@@ -1,13 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientGameModule, ClientGameProps } from '@partybox/game-sdk';
 import {
   AvatarBadge,
   CountdownBar,
   TouchDrawingCanvas,
+  type TouchDrawingCanvasHandle,
 } from '@partybox/game-ui';
 import { CheckCircle2, Palette, Send, Sparkles } from 'lucide-react';
 import { drawGuessManifest } from './manifest.js';
-import type { DrawAction, DrawPlayerView } from './server.js';
+import type { DrawAction, DrawPlayerView, DrawStreamEvent } from './server.js';
 
 function DrawGuessBoard({
   view,
@@ -17,15 +18,31 @@ function DrawGuessBoard({
   phaseEndsAt,
   serverTimeOffset,
   sendAction,
+  sendStream,
+  subscribeStream,
   playSound,
   vibrate,
 }: ClientGameProps<DrawPlayerView, DrawAction>) {
   const [guessInput, setGuessInput] = useState('');
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const canvasHandleRef = useRef<TouchDrawingCanvasHandle | null>(null);
   const prevGuessedRef = useRef<boolean>(false);
+  const currentTurnKeyRef = useRef<string>(view.turnKey);
 
-  const playerMap = new Map(players.map((p) => [p.id, p]));
+  currentTurnKeyRef.current = view.turnKey;
+
+  const playerMap = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
   const drawer = playerMap.get(view.currentDrawerId);
+
+  // Subscribe directly to 30fps live drawing stream — bypasses React re-renders completely!
+  useEffect(() => {
+    return subscribeStream((event) => {
+      if (event.gameId !== drawGuessManifest.id) return;
+      const data = event.payload as DrawStreamEvent | undefined;
+      if (!data || data.turnKey !== currentTurnKeyRef.current) return;
+      canvasHandleRef.current?.applyRemoteDelta(data);
+    });
+  }, [subscribeStream]);
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -38,6 +55,23 @@ function DrawGuessBoard({
     }
     prevGuessedRef.current = view.amGuessed;
   }, [view.amGuessed, playSound, vibrate]);
+
+  const handleStrokeDelta = useCallback(
+    (delta: { id: string; color: string; size: number; points: Array<[number, number]> }) => {
+      sendStream({ type: 'stroke_delta', ...delta });
+    },
+    [sendStream],
+  );
+
+  const handleUndo = useCallback(() => {
+    playSound('tap');
+    sendStream({ type: 'undo' });
+  }, [playSound, sendStream]);
+
+  const handleClear = useCallback(() => {
+    playSound('tap');
+    sendStream({ type: 'clear' });
+  }, [playSound, sendStream]);
 
   const handleGuessSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,19 +170,14 @@ function DrawGuessBoard({
       {view.phase === 'drawing' && (
         <>
           <TouchDrawingCanvas
+            ref={canvasHandleRef}
             strokes={view.strokes}
+            strokeSeq={view.strokeSeq}
+            turnKey={view.turnKey}
             editable={view.amDrawer}
-            onCommitStroke={(stroke) => {
-              sendAction({ type: 'add_stroke', stroke });
-            }}
-            onUndo={() => {
-              playSound('tap');
-              sendAction({ type: 'undo_stroke' });
-            }}
-            onClear={() => {
-              playSound('tap');
-              sendAction({ type: 'clear_canvas' });
-            }}
+            onStrokeDelta={handleStrokeDelta}
+            onUndo={handleUndo}
+            onClear={handleClear}
           />
 
           {/* Guess Feed */}

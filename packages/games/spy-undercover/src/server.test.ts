@@ -10,6 +10,7 @@ function createMockCtx() {
     random: () => 0.1,
     setPhaseTimeout: vi.fn(),
     broadcastViews: vi.fn(),
+    broadcastStream: vi.fn(),
     sendSystemMessage: vi.fn(),
     finishGame: vi.fn(),
   };

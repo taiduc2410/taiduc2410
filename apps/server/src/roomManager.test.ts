@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { io as createClient, type Socket } from 'socket.io-client';
 import type {
   ClientToServerEvents,
+  GameStreamPayload,
   GameViewPayload,
   RoomJoinResponse,
   RoomSnapshot,
@@ -148,10 +149,54 @@ describe('PartyBox Realtime Server Integration', () => {
     expect(lobbySnap.players.find((p) => p.id === specJoined.playerId)?.isSpectator).toBe(false);
 
     await new Promise((resolve) => host.emit('room:selectGame', { gameId: 'draw-guess' }, resolve));
+    const drawViewPromise = waitForEvent<GameViewPayload>(
+      host,
+      'game:view',
+      (v) => v.gameId === 'draw-guess' && v.phase === 'choose_word',
+    );
     const startedDraw = await new Promise<{ ok: boolean }>((resolve) => {
       host.emit('room:startGame', (res) => resolve(res));
     });
     expect(startedDraw.ok).toBe(true);
+
+    // 6b. Verify low-latency game:stream relays drawing delta to non-drawer without echoing to drawer
+    const drawView = await drawViewPromise;
+    const viewData = drawView.view as { currentDrawerId: string };
+    const drawerSock =
+      viewData.currentDrawerId === created.playerId
+        ? host
+        : viewData.currentDrawerId === joined.playerId
+          ? p2Reconnected
+          : p3;
+    const watcherSock = drawerSock === host ? p2Reconnected : host;
+
+    await new Promise((resolve) =>
+      drawerSock.emit('game:action', { action: { type: 'choose_word', index: 0 } }, resolve),
+    );
+
+    let drawerReceivedEcho = false;
+    drawerSock.on('game:stream', () => {
+      drawerReceivedEcho = true;
+    });
+
+    const streamPromise = waitForEvent<GameStreamPayload>(watcherSock, 'game:stream');
+    drawerSock.emit('game:stream', {
+      data: {
+        type: 'stroke_delta',
+        id: 'st-live',
+        color: '#ef4444',
+        size: 8,
+        points: [
+          [0.1, 0.1],
+          [0.2, 0.25],
+        ],
+      },
+    });
+    const receivedStream = await streamPromise;
+    expect(receivedStream.gameId).toBe('draw-guess');
+    expect((receivedStream.payload as { type: string; id: string }).id).toBe('st-live');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(drawerReceivedEcho).toBe(false);
 
     // 7. Host leaves room -> Host Migration transfers host to Linh
     const migratedPromise = waitForEvent<RoomSnapshot>(

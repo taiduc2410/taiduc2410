@@ -3,6 +3,7 @@ import {
   AVATARS,
   type ChatMessage,
   type GameResultSummary,
+  type GameStreamPayload,
   type GameViewPayload,
   type PlayerProfile,
   type ReactionEvent,
@@ -15,6 +16,22 @@ import { playGameSound, triggerVibrate } from '../lib/sound';
 const PROFILE_KEY = 'partybox_profile_v1';
 const SESSION_KEY = 'partybox_session_v1';
 const MUTED_KEY = 'partybox_muted_v1';
+
+// Module-level stream listeners bypass Zustand/React re-renders for 60fps real-time updates
+const streamListeners = new Set<(event: GameStreamPayload) => void>();
+
+export function subscribeGameStream(
+  listener: (event: GameStreamPayload) => void,
+): () => void {
+  streamListeners.add(listener);
+  return () => {
+    streamListeners.delete(listener);
+  };
+}
+
+export function sendGameStream(data: unknown): void {
+  getSocket().emit('game:stream', { data });
+}
 
 interface SavedSession {
   roomCode: string;
@@ -198,6 +215,12 @@ export const usePartyStore = create<PartyStore>((set, get) => ({
 
     socket.on('game:view', (payload: GameViewPayload) => {
       set({ gameView: payload });
+    });
+
+    socket.on('game:stream', (payload: GameStreamPayload) => {
+      for (const listener of streamListeners) {
+        listener(payload);
+      }
     });
 
     socket.on('game:results', (results: GameResultSummary) => {

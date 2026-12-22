@@ -1,5 +1,10 @@
 import type { ComponentType } from 'react';
-import type { GameManifest, GameResultSummary, RoomPlayer } from '@partybox/shared';
+import type {
+  GameManifest,
+  GameResultSummary,
+  GameStreamPayload,
+  RoomPlayer,
+} from '@partybox/shared';
 
 export type GameSoundEffect =
   | 'tap'
@@ -27,6 +32,8 @@ export interface ServerGameContext {
   setPhaseTimeout: (ms: number | null) => void;
   /** Push personalized getViewForPlayer() projections to all players in the room */
   broadcastViews: () => void;
+  /** Emit a lightweight high-frequency stream packet (e.g. live drawing delta) without full view resend */
+  broadcastStream: (payload: unknown, options?: { excludePlayerId?: string }) => void;
   /** Post a system message into the room chat */
   sendSystemMessage: (text: string) => void;
   /** Trigger game completion & party scoreboard update */
@@ -61,6 +68,13 @@ export interface ServerGameModule<
     action: TAction,
     ctx: ServerGameContext,
   ) => { ok: true } | { ok: false; error: string };
+  /** Optional fire-and-forget low-latency stream handler (e.g. live drawing deltas) */
+  onStream?: (
+    state: TState,
+    playerId: string,
+    data: unknown,
+    ctx: ServerGameContext,
+  ) => void;
   onPhaseTimeout: (state: TState, ctx: ServerGameContext) => void;
   onPlayerConnectionChange?: (
     state: TState,
@@ -93,6 +107,10 @@ export interface ClientGameProps<TView = unknown, TAction = unknown> {
   phaseEndsAt: number | null;
   serverTimeOffset: number;
   sendAction: (action: TAction) => Promise<{ ok: boolean; error?: string }>;
+  /** Fire-and-forget low-latency stream sender (no ACK roundtrip wait) */
+  sendStream: (data: unknown) => void;
+  /** Subscribe to incoming server stream packets directly without triggering parent React re-renders */
+  subscribeStream: (listener: (event: GameStreamPayload) => void) => () => void;
   playSound: (sound: GameSoundEffect) => void;
   vibrate: (pattern?: number | number[]) => void;
 }
