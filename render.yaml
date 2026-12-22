@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: partybox-realtime-server
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci && npm run build -w @partybox/server
+    startCommand: npm run start -w @partybox/server
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production

@@ -1,0 +1,30 @@
+{
+  "name": "partybox-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/shared",
+    "packages/game-sdk",
+    "packages/content-vn",
+    "packages/game-ui",
+    "packages/games/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c cyan,magenta \"npm run dev -w @partybox/server\" \"npm run dev -w @partybox/web\"",
+    "dev:server": "npm run dev -w @partybox/server",
+    "dev:web": "npm run dev -w @partybox/web",
+    "build": "npm run build -w @partybox/server && npm run build -w @partybox/web",
+    "typecheck": "tsc -p apps/server/tsconfig.json --noEmit && tsc -p apps/web/tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.7"
+  }
+}
