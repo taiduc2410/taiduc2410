@@ -19,6 +19,16 @@ export function HomeScreen({ initialRoomCode = '' }: HomeScreenProps) {
   );
   const [serverInput, setServerInput] = useState(() => getConfiguredServerUrl());
   const [showServerConfig, setShowServerConfig] = useState(false);
+  const [connectTimedOut, setConnectTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (socketConnected) {
+      setConnectTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setConnectTimedOut(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, [socketConnected]);
 
   const handleSaveServerUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -75,11 +85,11 @@ export function HomeScreen({ initialRoomCode = '' }: HomeScreenProps) {
           }`}
         >
           {socketConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-          {socketConnected ? 'Sẵn sàng' : 'Chưa kết nối Server'}
+          {socketConnected ? 'Sẵn sàng' : connectTimedOut ? 'Chưa kết nối Server' : 'Đang kết nối...'}
         </button>
       </header>
 
-      {(!socketConnected || showServerConfig) && (
+      {(showServerConfig || (!socketConnected && connectTimedOut)) && (
         <form
           onSubmit={handleSaveServerUrl}
           className="rounded-2xl bg-amber-500/10 p-3.5 ring-1 ring-amber-400/30 space-y-2.5"
