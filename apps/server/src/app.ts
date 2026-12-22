@@ -55,6 +55,16 @@ export async function createPartyServer(
       emitGameViewToSocket: (socketId, payload) => {
         io.to(socketId).emit('game:view', payload);
       },
+      emitGameStream: (roomCode, payload, excludeSocketId) => {
+        if (excludeSocketId) {
+          const senderSocket = io.sockets.sockets.get(excludeSocketId);
+          if (senderSocket) {
+            senderSocket.to(roomCode).emit('game:stream', payload);
+            return;
+          }
+        }
+        io.to(roomCode).emit('game:stream', payload);
+      },
       emitGameResults: (roomCode, results) => {
         io.to(roomCode).emit('game:results', results);
       },
@@ -154,6 +164,10 @@ export async function createPartyServer(
 
     socket.on('game:action', (payload, ack) => {
       ack?.(roomManager.handleGameAction(socket.id, payload?.action));
+    });
+
+    socket.on('game:stream', (payload) => {
+      roomManager.handleGameStream(socket.id, payload?.data);
     });
 
     socket.on('time:ping', (ack) => {

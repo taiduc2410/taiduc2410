@@ -9,6 +9,7 @@ import {
   type AckResult,
   type ChatMessage,
   type GameResultSummary,
+  type GameStreamPayload,
   type GameViewPayload,
   type PlayerProfile,
   type ReactionEvent,
@@ -54,6 +55,11 @@ interface InternalRoom {
 export interface RoomBroadcaster {
   emitRoomState: (roomCode: string, snapshot: RoomSnapshot) => void;
   emitGameViewToSocket: (socketId: string, payload: GameViewPayload) => void;
+  emitGameStream: (
+    roomCode: string,
+    payload: GameStreamPayload,
+    excludeSocketId?: string,
+  ) => void;
   emitGameResults: (roomCode: string, results: GameResultSummary) => void;
   emitChatMessage: (roomCode: string, message: ChatMessage) => void;
   emitReaction: (roomCode: string, reaction: ReactionEvent) => void;
@@ -215,6 +221,21 @@ export class RoomManager {
       },
       broadcastViews: () => {
         this.broadcastGameViews(room);
+      },
+      broadcastStream: (payload, options) => {
+        if (!room.game) return;
+        const excludeSocketId = options?.excludePlayerId
+          ? (room.players.find((p) => p.id === options.excludePlayerId)?.socketId ?? undefined)
+          : undefined;
+        this.broadcaster.emitGameStream(
+          room.code,
+          {
+            gameId: room.game.gameId,
+            senderId: options?.excludePlayerId ?? 'server',
+            payload,
+          },
+          excludeSocketId,
+        );
       },
       sendSystemMessage: (text) => {
         this.pushSystemMessage(room, text);
@@ -755,6 +776,16 @@ export class RoomManager {
       validated.data,
       this.createGameContext(room),
     );
+  }
+
+  public handleGameStream(socketId: string, data: unknown): void {
+    const ctx = this.getContextBySocket(socketId);
+    if (!ctx) return;
+    const { room, player } = ctx;
+    if (room.status !== 'playing' || !room.game || room.game.finished || player.isSpectator) {
+      return;
+    }
+    room.game.module.onStream?.(room.game.state, player.id, data, this.createGameContext(room));
   }
 
   public handleChat(socketId: string, rawText: string): AckResult {

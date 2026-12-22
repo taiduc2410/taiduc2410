@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { forwardRef, memo, useEffect, useId, useImperativeHandle, useRef, useState } from 'react';
 import { getAvatarById } from '@partybox/shared';
 import { Crown, Eye, EyeOff, RotateCcw, Trash2, X } from 'lucide-react';
 
@@ -274,7 +274,7 @@ export function PlayerVoteGrid({
 }
 
 /* -------------------------------------------------------------------------- */
-/* 5. TouchDrawingCanvas (Mobile-optimized HTML5 Canvas with Pointer Events)  */
+/* 5. TouchDrawingCanvas (60fps Incremental + Smooth Bezier Mobile Canvas)    */
 /* -------------------------------------------------------------------------- */
 export interface CanvasStroke {
   id: string;
@@ -283,9 +283,39 @@ export interface CanvasStroke {
   points: Array<[number, number]>;
 }
 
+export type CanvasRemoteDelta =
+  | {
+      type: 'stroke_delta';
+      id: string;
+      color: string;
+      size: number;
+      points: Array<[number, number]>;
+      seq?: number;
+    }
+  | { type: 'undo'; seq?: number }
+  | { type: 'clear'; seq?: number };
+
+export interface TouchDrawingCanvasHandle {
+  applyRemoteDelta: (delta: CanvasRemoteDelta) => void;
+  hydrateStrokes: (strokes: CanvasStroke[], seq: number) => void;
+}
+
 export interface TouchDrawingCanvasProps {
+  /** Authoritative strokes snapshot used ONLY for initial mount, turn reset, or reconnect catch-up */
   strokes: CanvasStroke[];
+  /** Monotonic stroke sequence from server to skip redundant full redraws */
+  strokeSeq?: number;
+  /** Unique key per drawing turn so canvas resets cleanly between turns */
+  turnKey?: string;
   editable: boolean;
+  /** Live high-frequency delta emitter (~30fps batches while finger moves) */
+  onStrokeDelta?: (delta: {
+    id: string;
+    color: string;
+    size: number;
+    points: Array<[number, number]>;
+  }) => void;
+  /** Legacy fallback if caller only wants completed stroke */
   onCommitStroke?: (stroke: CanvasStroke) => void;
   onUndo?: () => void;
   onClear?: () => void;
@@ -310,214 +340,486 @@ const BRUSH_SIZES = [
   { label: 'Lớn', value: 16 },
 ];
 
-export function TouchDrawingCanvas({
-  strokes,
-  editable,
-  onCommitStroke,
-  onUndo,
-  onClear,
-}: TouchDrawingCanvasProps) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [color, setColor] = useState('#111827');
-  const [size, setSize] = useState(8);
-  const activeStrokeRef = useRef<CanvasStroke | null>(null);
-  const [, forceTick] = useState(0);
+const STREAM_FLUSH_MS = 35;
+const MIN_POINT_DIST = 0.0045;
 
-  const renderAll = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const width = canvas.width;
-    const height = canvas.height;
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, width, height);
-
-    const allStrokes = activeStrokeRef.current
-      ? [...strokes, activeStrokeRef.current]
-      : strokes;
-
-    const scale = width / 360;
-    for (const stroke of allStrokes) {
-      if (stroke.points.length === 0) continue;
-      ctx.save();
-      ctx.strokeStyle = stroke.color;
-      ctx.fillStyle = stroke.color;
-      ctx.lineWidth = stroke.size * scale;
-      ctx.lineCap = 'round';
-      ctx.lineJoin = 'round';
-
-      if (stroke.points.length === 1) {
-        const [x, y] = stroke.points[0]!;
-        ctx.beginPath();
-        ctx.arc(x * width, y * height, (stroke.size * scale) / 2, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.beginPath();
-        const [x0, y0] = stroke.points[0]!;
-        ctx.moveTo(x0 * width, y0 * height);
-        for (let i = 1; i < stroke.points.length; i++) {
-          const [px, py] = stroke.points[i]!;
-          ctx.lineTo(px * width, py * height);
-        }
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  };
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.max(300, Math.round(rect.width * dpr));
-      canvas.height = Math.max(220, Math.round(rect.height * dpr));
-      renderAll();
-    };
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(canvas);
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    renderAll();
-  });
-
-  const getNormalizedPoint = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
-    const canvas = canvasRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    return [Number(x.toFixed(4)), Number(y.toFixed(4))];
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!editable) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    const pt = getNormalizedPoint(e);
-    activeStrokeRef.current = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      color,
-      size,
-      points: [pt],
-    };
-    renderAll();
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!editable || !activeStrokeRef.current) return;
-    const pt = getNormalizedPoint(e);
-    const pts = activeStrokeRef.current.points;
-    const last = pts[pts.length - 1];
-    // Thin out dense touch points for lightweight realtime payloads
-    if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 0.006) {
-      pts.push(pt);
-      renderAll();
-      // Auto-chunk long continuous strokes so guessers see progress live
-      if (pts.length >= 60) {
-        const finished = activeStrokeRef.current;
-        onCommitStroke?.(finished);
-        activeStrokeRef.current = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          color,
-          size,
-          points: [pt],
-        };
-      }
-    }
-  };
-
-  const handlePointerUp = () => {
-    if (!editable || !activeStrokeRef.current) return;
-    const finished = activeStrokeRef.current;
-    activeStrokeRef.current = null;
-    onCommitStroke?.(finished);
-    forceTick((n) => n + 1);
-  };
-
+function get2dContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
   return (
-    <div className="flex flex-col gap-2">
-      <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl bg-white shadow-lg ring-2 ring-white/15">
-        <canvas
-          ref={canvasRef}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          className={`h-full w-full block ${editable ? 'touch-none cursor-crosshair' : 'pointer-events-none'}`}
-        />
-      </div>
-
-      {editable && (
-        <div className="flex flex-col gap-2 rounded-2xl bg-slate-900/90 p-2.5 ring-1 ring-white/10">
-          <div className="flex items-center justify-between gap-1.5 overflow-x-auto pb-0.5">
-            {PALETTE.map((swatch) => {
-              const active = color === swatch;
-              return (
-                <button
-                  key={swatch}
-                  type="button"
-                  aria-label={swatch === '#ffffff' ? 'Tẩy trắng' : `Màu ${swatch}`}
-                  onClick={() => setColor(swatch)}
-                  className={`h-7 w-7 shrink-0 rounded-full border-2 transition-transform ${
-                    active ? 'scale-115 border-cyan-400 ring-2 ring-cyan-400/50' : 'border-white/25'
-                  }`}
-                  style={{ backgroundColor: swatch }}
-                />
-              );
-            })}
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              {BRUSH_SIZES.map((b) => (
-                <button
-                  key={b.value}
-                  type="button"
-                  onClick={() => setSize(b.value)}
-                  className={`flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition ${
-                    size === b.value
-                      ? 'bg-cyan-500 text-slate-950'
-                      : 'bg-white/10 text-slate-200 hover:bg-white/15'
-                  }`}
-                >
-                  <span
-                    className="rounded-full bg-current"
-                    style={{ width: Math.min(12, b.value), height: Math.min(12, b.value) }}
-                  />
-                  {b.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onUndo}
-                className="flex h-9 items-center gap-1 rounded-xl bg-white/10 px-2.5 text-xs font-semibold text-slate-200 active:scale-95"
-                title="Hoàn tác nét vẽ"
-              >
-                <RotateCcw className="h-4 w-4" />
-                <span>Lùi</span>
-              </button>
-              <button
-                type="button"
-                onClick={onClear}
-                className="flex h-9 items-center gap-1 rounded-xl bg-rose-500/20 px-2.5 text-xs font-semibold text-rose-300 active:scale-95"
-                title="Xóa toàn bộ"
-              >
-                <Trash2 className="h-4 w-4" />
-                <span>Xóa</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+    canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+    canvas.getContext('2d')
   );
 }
+
+function drawFullStrokeSmooth(
+  ctx: CanvasRenderingContext2D,
+  stroke: CanvasStroke,
+  width: number,
+  height: number,
+) {
+  const pts = stroke.points;
+  if (pts.length === 0) return;
+
+  const lineWidth = stroke.size * (width / 360);
+  ctx.strokeStyle = stroke.color;
+  ctx.fillStyle = stroke.color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (pts.length === 1) {
+    const [x, y] = pts[0]!;
+    ctx.beginPath();
+    ctx.arc(x * width, y * height, lineWidth / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  ctx.beginPath();
+  const [x0, y0] = pts[0]!;
+  ctx.moveTo(x0 * width, y0 * height);
+
+  if (pts.length === 2) {
+    const [x1, y1] = pts[1]!;
+    ctx.lineTo(x1 * width, y1 * height);
+    ctx.stroke();
+    return;
+  }
+
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [cx, cy] = pts[i]!;
+    const [nx, ny] = pts[i + 1]!;
+    const mx = ((cx + nx) * 0.5) * width;
+    const my = ((cy + ny) * 0.5) * height;
+    ctx.quadraticCurveTo(cx * width, cy * height, mx, my);
+  }
+  const [lx, ly] = pts[pts.length - 1]!;
+  ctx.lineTo(lx * width, ly * height);
+  ctx.stroke();
+}
+
+/**
+ * O(1) incremental smooth Bezier segment renderer for the newest appended points of a stroke.
+ * Avoids clearing and redrawing all previous strokes on every pointer move!
+ */
+function drawIncrementalPoints(
+  ctx: CanvasRenderingContext2D,
+  stroke: CanvasStroke,
+  prevCount: number,
+  width: number,
+  height: number,
+) {
+  const pts = stroke.points;
+  const total = pts.length;
+  if (total <= prevCount) return;
+
+  const lineWidth = stroke.size * (width / 360);
+  ctx.strokeStyle = stroke.color;
+  ctx.fillStyle = stroke.color;
+  ctx.lineWidth = lineWidth;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (prevCount === 0 && total === 1) {
+    const [x, y] = pts[0]!;
+    ctx.beginPath();
+    ctx.arc(x * width, y * height, lineWidth / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+
+  ctx.beginPath();
+  const startIdx = Math.max(1, prevCount);
+  for (let i = startIdx; i < total; i++) {
+    if (i === 1) {
+      const [x0, y0] = pts[0]!;
+      const [x1, y1] = pts[1]!;
+      ctx.moveTo(x0 * width, y0 * height);
+      ctx.lineTo(((x0 + x1) * 0.5) * width, ((y0 + y1) * 0.5) * height);
+    } else {
+      const [px, py] = pts[i - 2]!;
+      const [cx, cy] = pts[i - 1]!;
+      const [nx, ny] = pts[i]!;
+      const m1x = ((px + cx) * 0.5) * width;
+      const m1y = ((py + cy) * 0.5) * height;
+      const m2x = ((cx + nx) * 0.5) * width;
+      const m2y = ((cy + ny) * 0.5) * height;
+      ctx.moveTo(m1x, m1y);
+      ctx.quadraticCurveTo(cx * width, cy * height, m2x, m2y);
+    }
+  }
+  ctx.stroke();
+}
+
+const TouchDrawingCanvasInner = forwardRef<TouchDrawingCanvasHandle, TouchDrawingCanvasProps>(
+  function TouchDrawingCanvasInner(
+    {
+      strokes,
+      strokeSeq = 0,
+      turnKey = 'default',
+      editable,
+      onStrokeDelta,
+      onCommitStroke,
+      onUndo,
+      onClear,
+    },
+    ref,
+  ) {
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const rectRef = useRef<DOMRect | null>(null);
+    const [color, setColor] = useState('#111827');
+    const [size, setSize] = useState(8);
+
+    // Authoritative local mirror of all strokes (zero flicker, instant optimistic draw/undo/clear)
+    const localStrokesRef = useRef<CanvasStroke[]>([]);
+    const lastSeqRef = useRef<number>(-1);
+    const hydratedTurnRef = useRef<string>('');
+
+    // Active pointer stroke + delta batching refs
+    const activeStrokeRef = useRef<CanvasStroke | null>(null);
+    const pendingPointsRef = useRef<Array<[number, number]>>([]);
+    const flushTimerRef = useRef<number | null>(null);
+
+    const redrawAll = () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = get2dContext(canvas);
+      if (!ctx) return;
+
+      const width = canvas.width;
+      const height = canvas.height;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
+
+      for (const stroke of localStrokesRef.current) {
+        drawFullStrokeSmooth(ctx, stroke, width, height);
+      }
+    };
+
+    const hydrateStrokes = (nextStrokes: CanvasStroke[], nextSeq: number) => {
+      localStrokesRef.current = nextStrokes.map((s) => ({
+        ...s,
+        points: [...s.points],
+      }));
+      lastSeqRef.current = nextSeq;
+      redrawAll();
+    };
+
+    const applyRemoteDelta = (delta: CanvasRemoteDelta) => {
+      if (delta.seq !== undefined && delta.seq <= lastSeqRef.current) return;
+      if (delta.seq !== undefined) lastSeqRef.current = delta.seq;
+
+      const canvas = canvasRef.current;
+      const ctx = canvas ? get2dContext(canvas) : null;
+
+      if (delta.type === 'clear') {
+        localStrokesRef.current = [];
+        redrawAll();
+        return;
+      }
+      if (delta.type === 'undo') {
+        localStrokesRef.current.pop();
+        redrawAll();
+        return;
+      }
+
+      const list = localStrokesRef.current;
+      const last = list[list.length - 1];
+      let target: CanvasStroke;
+      let prevCount: number;
+
+      if (last && last.id === delta.id) {
+        target = last;
+        prevCount = target.points.length;
+        target.points.push(...delta.points);
+      } else {
+        target = {
+          id: delta.id,
+          color: delta.color,
+          size: delta.size,
+          points: [...delta.points],
+        };
+        prevCount = 0;
+        list.push(target);
+      }
+
+      if (canvas && ctx) {
+        drawIncrementalPoints(ctx, target, prevCount, canvas.width, canvas.height);
+      }
+    };
+
+    useImperativeHandle(ref, () => ({
+      applyRemoteDelta,
+      hydrateStrokes,
+    }));
+
+    // ResizeObserver: update backing store resolution & cached rect ONLY on resize
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const resize = () => {
+        const rect = canvas.getBoundingClientRect();
+        rectRef.current = rect;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const nextW = Math.max(300, Math.round(rect.width * dpr));
+        const nextH = Math.max(220, Math.round(rect.height * dpr));
+        if (canvas.width !== nextW || canvas.height !== nextH) {
+          canvas.width = nextW;
+          canvas.height = nextH;
+        }
+        redrawAll();
+      };
+      resize();
+      const observer = new ResizeObserver(resize);
+      observer.observe(canvas);
+      return () => observer.disconnect();
+    }, []);
+
+    // Hydrate cleanly on turn change or reconnect catch-up (never interrupts active drawer)
+    useEffect(() => {
+      if (hydratedTurnRef.current !== turnKey) {
+        hydratedTurnRef.current = turnKey;
+        activeStrokeRef.current = null;
+        pendingPointsRef.current = [];
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+          flushTimerRef.current = null;
+        }
+        hydrateStrokes(strokes, strokeSeq);
+        return;
+      }
+
+      // If non-drawer missed stream packets (e.g. phone slept & reconnected), catch up cleanly
+      if (!editable && strokeSeq > lastSeqRef.current) {
+        hydrateStrokes(strokes, strokeSeq);
+      }
+    }, [turnKey, strokes, strokeSeq, editable]);
+
+    useEffect(() => {
+      return () => {
+        if (flushTimerRef.current !== null) {
+          window.clearTimeout(flushTimerRef.current);
+        }
+      };
+    }, []);
+
+    const flushPendingDelta = () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      const stroke = activeStrokeRef.current;
+      const pts = pendingPointsRef.current;
+      if (!stroke || pts.length === 0) return;
+
+      const batch = pts.splice(0, pts.length);
+      onStrokeDelta?.({
+        id: stroke.id,
+        color: stroke.color,
+        size: stroke.size,
+        points: batch,
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (flushTimerRef.current !== null) return;
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        flushPendingDelta();
+      }, STREAM_FLUSH_MS);
+    };
+
+    const toNormalizedPoint = (clientX: number, clientY: number): [number, number] => {
+      const rect = rectRef.current ?? canvasRef.current!.getBoundingClientRect();
+      const x = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const y = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      return [Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000];
+    };
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (!editable) return;
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      // Refresh bounding rect once per stroke (eliminates layout thrashing during move!)
+      rectRef.current = e.currentTarget.getBoundingClientRect();
+
+      const pt = toNormalizedPoint(e.clientX, e.clientY);
+      const newStroke: CanvasStroke = {
+        id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        color,
+        size,
+        points: [pt],
+      };
+      activeStrokeRef.current = newStroke;
+      localStrokesRef.current.push(newStroke);
+      pendingPointsRef.current = [pt];
+
+      const canvas = canvasRef.current;
+      const ctx = canvas ? get2dContext(canvas) : null;
+      if (canvas && ctx) {
+        drawIncrementalPoints(ctx, newStroke, 0, canvas.width, canvas.height);
+      }
+      scheduleFlush();
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (!editable || !activeStrokeRef.current) return;
+      const stroke = activeStrokeRef.current;
+      const prevCount = stroke.points.length;
+
+      // Use high-resolution coalesced touch samples when supported by browser
+      const nativeEvent = e.nativeEvent as PointerEvent;
+      const samples =
+        typeof nativeEvent.getCoalescedEvents === 'function'
+          ? nativeEvent.getCoalescedEvents()
+          : [nativeEvent];
+      const events = samples.length > 0 ? samples : [nativeEvent];
+
+      let addedAny = false;
+      for (const sample of events) {
+        const pt = toNormalizedPoint(sample.clientX, sample.clientY);
+        const last = stroke.points[stroke.points.length - 1];
+        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= MIN_POINT_DIST) {
+          stroke.points.push(pt);
+          pendingPointsRef.current.push(pt);
+          addedAny = true;
+        }
+      }
+
+      if (!addedAny) return;
+
+      const canvas = canvasRef.current;
+      const ctx = canvas ? get2dContext(canvas) : null;
+      if (canvas && ctx) {
+        drawIncrementalPoints(ctx, stroke, prevCount, canvas.width, canvas.height);
+      }
+
+      if (pendingPointsRef.current.length >= 24) {
+        flushPendingDelta();
+      } else {
+        scheduleFlush();
+      }
+    };
+
+    const handlePointerUp = () => {
+      if (!editable || !activeStrokeRef.current) return;
+      const finished = activeStrokeRef.current;
+      flushPendingDelta();
+      // Draw final tip cap cleanly to the exact last point
+      const canvas = canvasRef.current;
+      const ctx = canvas ? get2dContext(canvas) : null;
+      if (canvas && ctx && finished.points.length >= 2) {
+        const prev = finished.points[finished.points.length - 2]!;
+        const last = finished.points[finished.points.length - 1]!;
+        ctx.strokeStyle = finished.color;
+        ctx.lineWidth = finished.size * (canvas.width / 360);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(((prev[0] + last[0]) * 0.5) * canvas.width, ((prev[1] + last[1]) * 0.5) * canvas.height);
+        ctx.lineTo(last[0] * canvas.width, last[1] * canvas.height);
+        ctx.stroke();
+      }
+      activeStrokeRef.current = null;
+      if (!onStrokeDelta) {
+        onCommitStroke?.(finished);
+      }
+    };
+
+    const handleLocalUndo = () => {
+      if (!editable || localStrokesRef.current.length === 0) return;
+      localStrokesRef.current.pop();
+      redrawAll();
+      onUndo?.();
+    };
+
+    const handleLocalClear = () => {
+      if (!editable || localStrokesRef.current.length === 0) return;
+      localStrokesRef.current = [];
+      redrawAll();
+      onClear?.();
+    };
+
+    return (
+      <div className="flex flex-col gap-2">
+        <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl bg-white shadow-lg ring-2 ring-white/15">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            className={`h-full w-full block ${editable ? 'touch-none cursor-crosshair' : 'pointer-events-none'}`}
+          />
+        </div>
+
+        {editable && (
+          <div className="flex flex-col gap-2 rounded-2xl bg-slate-900/90 p-2.5 ring-1 ring-white/10">
+            <div className="flex items-center justify-between gap-1.5 overflow-x-auto pb-0.5">
+              {PALETTE.map((swatch) => {
+                const active = color === swatch;
+                return (
+                  <button
+                    key={swatch}
+                    type="button"
+                    aria-label={swatch === '#ffffff' ? 'Tẩy trắng' : `Màu ${swatch}`}
+                    onClick={() => setColor(swatch)}
+                    className={`h-7 w-7 shrink-0 rounded-full border-2 transition-transform ${
+                      active ? 'scale-115 border-cyan-400 ring-2 ring-cyan-400/50' : 'border-white/25'
+                    }`}
+                    style={{ backgroundColor: swatch }}
+                  />
+                );
+              })}
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {BRUSH_SIZES.map((b) => (
+                  <button
+                    key={b.value}
+                    type="button"
+                    onClick={() => setSize(b.value)}
+                    className={`flex h-9 items-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold transition ${
+                      size === b.value
+                        ? 'bg-cyan-500 text-slate-950'
+                        : 'bg-white/10 text-slate-200 hover:bg-white/15'
+                    }`}
+                  >
+                    <span
+                      className="rounded-full bg-current"
+                      style={{ width: Math.min(12, b.value), height: Math.min(12, b.value) }}
+                    />
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleLocalUndo}
+                  className="flex h-9 items-center gap-1 rounded-xl bg-white/10 px-2.5 text-xs font-semibold text-slate-200 active:scale-95"
+                  title="Hoàn tác nét vẽ"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  <span>Lùi</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLocalClear}
+                  className="flex h-9 items-center gap-1 rounded-xl bg-rose-500/20 px-2.5 text-xs font-semibold text-rose-300 active:scale-95"
+                  title="Xóa toàn bộ"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span>Xóa</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  },
+);
+
+export const TouchDrawingCanvas = memo(TouchDrawingCanvasInner);
 
 /* -------------------------------------------------------------------------- */
 /* 6. NativeModal (Built on native <dialog> per Modern Web Guidance)          */

@@ -10,6 +10,7 @@ function createMockCtx() {
     random: () => 0.25,
     setPhaseTimeout: vi.fn(),
     broadcastViews: vi.fn(),
+    broadcastStream: vi.fn(),
     sendSystemMessage: vi.fn(),
     finishGame: vi.fn(),
   };
@@ -28,7 +29,7 @@ const PLAYERS: GamePlayer[] = [
 ];
 
 describe('drawGuessServer', () => {
-  it('hides secretWord from guessers and matches accent-insensitive Vietnamese guesses', () => {
+  it('streams stroke deltas without full view rebroadcast and matches accent-insensitive Vietnamese guesses', () => {
     const { ctx } = createMockCtx();
     const config = drawGuessServer.validateConfig({ rounds: 1, drawSeconds: 60 });
     const state = drawGuessServer.init(PLAYERS, config, ctx);
@@ -50,18 +51,33 @@ describe('drawGuessServer', () => {
     expect(drawGuessServer.getViewForPlayer(state, guessers[0]!.id).secretWord).toBeNull();
     expect(drawGuessServer.getViewForPlayer(state, guessers[0]!.id).maskedHint).toContain('_');
 
-    // Drawer adds stroke and undoes
-    expect(
-      drawGuessServer.onAction(
-        state,
-        drawerId,
-        {
-          type: 'add_stroke',
-          stroke: { id: 's1', color: '#000', size: 6, points: [[0.1, 0.2], [0.5, 0.5]] },
-        },
-        ctx,
-      ).ok,
-    ).toBe(true);
+    // Stream incremental stroke deltas -> merges into 1 stroke, excludes drawer, NO full broadcastViews!
+    const viewsBeforeStream = (ctx.broadcastViews as ReturnType<typeof vi.fn>).mock.calls.length;
+    drawGuessServer.onStream?.(
+      state,
+      drawerId,
+      { type: 'stroke_delta', id: 's1', color: '#111827', size: 8, points: [[0.1, 0.2], [0.2, 0.3]] },
+      ctx,
+    );
+    drawGuessServer.onStream?.(
+      state,
+      drawerId,
+      { type: 'stroke_delta', id: 's1', color: '#111827', size: 8, points: [[0.3, 0.4], [0.4, 0.5]] },
+      ctx,
+    );
+
+    expect(state.strokes).toHaveLength(1);
+    expect(state.strokes[0]!.points).toHaveLength(4);
+    expect(state.strokeSeq).toBe(2);
+    expect((ctx.broadcastViews as ReturnType<typeof vi.fn>).mock.calls.length).toBe(viewsBeforeStream);
+    expect(ctx.broadcastStream).toHaveBeenCalledTimes(2);
+    expect(ctx.broadcastStream).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'stroke_delta', id: 's1', seq: 2 }),
+      { excludePlayerId: drawerId },
+    );
+
+    // Non-drawer stream is strictly ignored
+    drawGuessServer.onStream?.(state, guessers[0]!.id, { type: 'clear' }, ctx);
     expect(state.strokes).toHaveLength(1);
 
     // First guesser submits accent-insensitive answer

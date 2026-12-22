@@ -47,7 +47,21 @@ export const drawActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('guess'), text: z.string().trim().min(1).max(60) }),
 ]);
 
+export const drawStreamInputSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('stroke_delta'),
+    id: z.string().min(1).max(40),
+    color: z.string().min(3).max(20),
+    size: z.number().min(1).max(40),
+    points: z.array(pointSchema).min(1).max(200),
+  }),
+  z.object({ type: z.literal('undo') }),
+  z.object({ type: z.literal('clear') }),
+]);
+
 export type DrawAction = z.infer<typeof drawActionSchema>;
+export type DrawStreamInput = z.infer<typeof drawStreamInputSchema>;
+export type DrawStreamEvent = DrawStreamInput & { seq: number; turnKey: string };
 export type DrawPhase = 'choose_word' | 'drawing' | 'turn_reveal' | 'finished';
 
 export interface GuessEntry {
@@ -72,6 +86,7 @@ export interface DrawState {
   secretWord: string;
   revealedCharIndices: number[];
   strokes: DrawStroke[];
+  strokeSeq: number;
   guesses: GuessEntry[];
   guessedPlayerIds: string[];
   turnPoints: Record<string, number>;
@@ -84,12 +99,14 @@ export interface DrawPlayerView {
   phase: DrawPhase;
   turnNumber: number;
   totalTurns: number;
+  turnKey: string;
   currentDrawerId: string;
   amDrawer: boolean;
   wordChoices: string[] | null;
   secretWord: string | null;
   maskedHint: string;
   strokes: DrawStroke[];
+  strokeSeq: number;
   guesses: Array<Omit<GuessEntry, 'privateTo'>>;
   guessedPlayerIds: string[];
   amGuessed: boolean;
@@ -99,7 +116,12 @@ export interface DrawPlayerView {
 
 const CHOOSE_WORD_MS = 12_000;
 const TURN_REVEAL_MS = 5_000;
-const MAX_STROKES = 250;
+const MAX_STROKES = 400;
+const MAX_POINTS_PER_STROKE = 1500;
+
+function getTurnKey(state: DrawState): string {
+  return `${state.turnIndex}-${state.currentDrawerId}`;
+}
 
 function levenshtein(a: string, b: string): number {
   const m = a.length;
@@ -143,7 +165,6 @@ function drawThreeChoices(state: DrawState, ctx: ServerGameContext): string[] {
 }
 
 function startTurn(state: DrawState, ctx: ServerGameContext): void {
-  // Skip turns of removed players
   while (
     state.turnIndex < state.turnQueue.length &&
     !state.playerIds.includes(state.turnQueue[state.turnIndex]!)
@@ -165,6 +186,7 @@ function startTurn(state: DrawState, ctx: ServerGameContext): void {
   state.secretWord = '';
   state.revealedCharIndices = [];
   state.strokes = [];
+  state.strokeSeq = 0;
   state.guesses = [];
   state.guessedPlayerIds = [];
   state.turnPoints = {};
@@ -177,6 +199,8 @@ function startTurn(state: DrawState, ctx: ServerGameContext): void {
 function beginDrawing(state: DrawState, word: string, ctx: ServerGameContext): void {
   state.secretWord = word;
   state.wordChoices = [];
+  state.strokes = [];
+  state.strokeSeq = 0;
   state.phase = 'drawing';
   const durationMs = state.config.drawSeconds * 1000;
   state.phaseEndsAt = ctx.now() + durationMs;
@@ -207,7 +231,10 @@ function maybeRevealHintLetters(state: DrawState, now: number): number[] {
   else if (progress > 0.45 && letterPositions.length >= 3) targetReveal = 1;
 
   while (state.revealedCharIndices.length < targetReveal && letterPositions.length > 0) {
-    const candidate = letterPositions[Math.floor((letterPositions.length * (state.revealedCharIndices.length + 1)) / 3)];
+    const candidate =
+      letterPositions[
+        Math.floor((letterPositions.length * (state.revealedCharIndices.length + 1)) / 3)
+      ];
     if (candidate !== undefined && !state.revealedCharIndices.includes(candidate)) {
       state.revealedCharIndices.push(candidate);
     } else {
@@ -215,6 +242,59 @@ function maybeRevealHintLetters(state: DrawState, now: number): number[] {
     }
   }
   return state.revealedCharIndices;
+}
+
+function applyStrokeDelta(
+  state: DrawState,
+  delta: DrawStreamInput,
+): boolean {
+  if (delta.type === 'stroke_delta') {
+    const lastStroke = state.strokes[state.strokes.length - 1];
+    if (lastStroke && lastStroke.id === delta.id) {
+      const remainingCap = MAX_POINTS_PER_STROKE - lastStroke.points.length;
+      if (remainingCap <= 0) return false;
+      const toAppend =
+        delta.points.length <= remainingCap
+          ? delta.points
+          : delta.points.slice(0, remainingCap);
+      lastStroke.points.push(...toAppend);
+      state.strokeSeq += 1;
+      return true;
+    }
+    const existing = state.strokes.find((s) => s.id === delta.id);
+    if (existing) {
+      const remainingCap = MAX_POINTS_PER_STROKE - existing.points.length;
+      if (remainingCap <= 0) return false;
+      existing.points.push(...delta.points.slice(0, remainingCap));
+      state.strokeSeq += 1;
+      return true;
+    }
+    if (state.strokes.length >= MAX_STROKES) return false;
+    state.strokes.push({
+      id: delta.id,
+      color: delta.color,
+      size: delta.size,
+      points: [...delta.points],
+    });
+    state.strokeSeq += 1;
+    return true;
+  }
+
+  if (delta.type === 'undo') {
+    if (state.strokes.length === 0) return false;
+    state.strokes.pop();
+    state.strokeSeq += 1;
+    return true;
+  }
+
+  if (delta.type === 'clear') {
+    if (state.strokes.length === 0) return false;
+    state.strokes = [];
+    state.strokeSeq += 1;
+    return true;
+  }
+
+  return false;
 }
 
 export const drawGuessServer: ServerGameModule<
@@ -263,6 +343,7 @@ export const drawGuessServer: ServerGameModule<
       secretWord: '',
       revealedCharIndices: [],
       strokes: [],
+      strokeSeq: 0,
       guesses: [],
       guessedPlayerIds: [],
       turnPoints: {},
@@ -274,6 +355,23 @@ export const drawGuessServer: ServerGameModule<
     state.wordChoices = drawThreeChoices(state, ctx);
     ctx.setPhaseTimeout(CHOOSE_WORD_MS);
     return state;
+  },
+
+  onStream(state, playerId, rawData, ctx) {
+    if (state.phase !== 'drawing' || playerId !== state.currentDrawerId) return;
+    const parsed = drawStreamInputSchema.safeParse(rawData);
+    if (!parsed.success) return;
+
+    const applied = applyStrokeDelta(state, parsed.data);
+    if (!applied) return;
+
+    const event: DrawStreamEvent = {
+      ...parsed.data,
+      seq: state.strokeSeq,
+      turnKey: getTurnKey(state),
+    };
+    // Relay ONLY the tiny delta to other players — drawer already rendered locally at 0ms!
+    ctx.broadcastStream(event, { excludePlayerId: playerId });
   },
 
   onAction(state, playerId, action, ctx) {
@@ -301,17 +399,31 @@ export const drawGuessServer: ServerGameModule<
       if (playerId !== state.currentDrawerId) {
         return { ok: false, error: 'Chỉ người vẽ mới được thao tác bảng vẽ.' };
       }
-      if (action.type === 'add_stroke') {
-        if (state.strokes.length >= MAX_STROKES) {
-          return { ok: false, error: 'Đã đạt giới hạn nét vẽ cho lượt này.' };
-        }
-        state.strokes.push(action.stroke);
-      } else if (action.type === 'undo_stroke') {
-        state.strokes.pop();
-      } else {
-        state.strokes = [];
+      const delta: DrawStreamInput =
+        action.type === 'add_stroke'
+          ? {
+              type: 'stroke_delta',
+              id: action.stroke.id,
+              color: action.stroke.color,
+              size: action.stroke.size,
+              points: action.stroke.points,
+            }
+          : action.type === 'undo_stroke'
+            ? { type: 'undo' }
+            : { type: 'clear' };
+
+      if (action.type === 'add_stroke' && state.strokes.length >= MAX_STROKES) {
+        return { ok: false, error: 'Đã đạt giới hạn nét vẽ cho lượt này.' };
       }
-      ctx.broadcastViews();
+      const applied = applyStrokeDelta(state, delta);
+      if (applied) {
+        const event: DrawStreamEvent = {
+          ...delta,
+          seq: state.strokeSeq,
+          turnKey: getTurnKey(state),
+        };
+        ctx.broadcastStream(event, { excludePlayerId: playerId });
+      }
       return { ok: true };
     }
 
@@ -373,7 +485,8 @@ export const drawGuessServer: ServerGameModule<
       const isClose =
         normGuess.length >= 2 &&
         (dist <= 2 ||
-          (normTarget.length >= 4 && (normTarget.includes(normGuess) || normGuess.includes(normTarget))));
+          (normTarget.length >= 4 &&
+            (normTarget.includes(normGuess) || normGuess.includes(normTarget))));
 
       state.guesses.push({
         id: `${ctx.now()}-${state.guesses.length}`,
@@ -437,7 +550,10 @@ export const drawGuessServer: ServerGameModule<
       ctx.finishGame();
       return;
     }
-    if (state.currentDrawerId === playerId && (state.phase === 'choose_word' || state.phase === 'drawing')) {
+    if (
+      state.currentDrawerId === playerId &&
+      (state.phase === 'choose_word' || state.phase === 'drawing')
+    ) {
       finishTurn(state, ctx);
     } else {
       ctx.broadcastViews();
@@ -466,12 +582,14 @@ export const drawGuessServer: ServerGameModule<
       phase: state.phase,
       turnNumber: Math.min(state.turnIndex + 1, state.turnQueue.length),
       totalTurns: state.turnQueue.length,
+      turnKey: getTurnKey(state),
       currentDrawerId: state.currentDrawerId,
       amDrawer,
       wordChoices: amDrawer && state.phase === 'choose_word' ? state.wordChoices : null,
       secretWord: showRealWord ? state.secretWord : null,
       maskedHint: state.secretWord ? buildMaskedHint(state.secretWord, revealedIndices) : '',
       strokes: state.strokes,
+      strokeSeq: state.strokeSeq,
       guesses: visibleGuesses,
       guessedPlayerIds: state.guessedPlayerIds,
       amGuessed: playerId !== null && state.guessedPlayerIds.includes(playerId),

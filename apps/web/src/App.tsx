@@ -1,7 +1,7 @@
 import React, { Suspense, useEffect, useMemo } from 'react';
 import { ArrowLeft, Eye, Volume2, VolumeX, WifiOff, X } from 'lucide-react';
 import { getClientGame } from './games/registry';
-import { usePartyStore } from './store/usePartyStore';
+import { sendGameStream, subscribeGameStream, usePartyStore } from './store/usePartyStore';
 import { HomeScreen } from './components/HomeScreen';
 import { LobbyScreen } from './components/LobbyScreen';
 import { ResultsScreen } from './components/ResultsScreen';
@@ -155,6 +155,8 @@ export function App() {
                   phaseEndsAt={gameView.phaseEndsAt}
                   serverTimeOffset={serverTimeOffset}
                   sendAction={sendGameAction}
+                  sendStream={sendGameStream}
+                  subscribeStream={subscribeGameStream}
                   playSound={playSound}
                   vibrate={vibrate}
                 />
