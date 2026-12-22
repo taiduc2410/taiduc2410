@@ -1,0 +1,22 @@
+{
+  "name": "@partybox/game-party-trivia",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./manifest": "./src/manifest.ts",
+    "./server": "./src/server.ts",
+    "./client": "./src/client.tsx"
+  },
+  "dependencies": {
+    "@partybox/shared": "*",
+    "@partybox/game-sdk": "*",
+    "@partybox/content-vn": "*",
+    "@partybox/game-ui": "*",
+    "lucide-react": "^0.475.0",
+    "zod": "^3.24.2"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  }
+}
