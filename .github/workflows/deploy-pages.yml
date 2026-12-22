@@ -38,7 +38,7 @@ jobs:
       - name: Build PWA for GitHub Pages
         env:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
-          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL }}
+          VITE_SERVER_URL: ${{ vars.VITE_SERVER_URL || 'https://partybox-server-production.up.railway.app' }}
         run: npm run build -w @partybox/web
 
       - name: Add SPA 404 fallback
